@@ -130,13 +130,22 @@ def test_spawn_shared_memory_and_cleanup():
     tactile.stop()
 
 
-@pytest.mark.parametrize("factory,error", [(FailedSensors, RuntimeError), (SilentSensors, TimeoutError)])
-def test_tactile_start_failure_cleans_resources(factory, error):
+@pytest.mark.parametrize(
+    "factory,timeout,error,message",
+    [
+        # Spawn imports this module before reaching the failing fake. Allow the
+        # same startup budget as the success case so we see the worker's error.
+        (FailedSensors, 10, RuntimeError, "sensor initialization failed"),
+        (SilentSensors, 1, TimeoutError, "before startup timeout"),
+    ],
+)
+def test_tactile_start_failure_cleans_resources(factory, timeout, error, message):
     tactile = TactileProcess({"finger": "fake"}, height=4, width=6, manager_factory=factory)
-    with pytest.raises(error):
-        tactile.start(1)
+    with pytest.raises(error, match=message):
+        tactile.start(timeout)
     assert tactile.shm is None
     assert tactile.process is None
+    assert tactile.status is None
 
 
 def test_compensation_formula_and_torque_clamp(config):
