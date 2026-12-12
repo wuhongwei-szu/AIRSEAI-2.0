@@ -1,6 +1,12 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # AIRSEAI 2.0
 
+> **Hongwei Wu’s personal fork** · [BlindPeg experiments](https://wuhongwei-szu.github.io/wuhongwei-szu/p/blindpeg/) · [Branch notes](docs/personal-vr-deployment.md)
+>
+> I worked on OpenXR teleoperation, tactile recording and recovery after interrupted capture.
+> The [gripper tests](tests/test_teleop_openxr_controller.py) cover pause and rejected inputs.
+> The [recovery tests](tests/test_collection_recovery.py) check that each retained episode still points to the right recording.
+
 An open-source embodied-AI platform: a dual-arm manipulator with vision-based tactile sensors, one
 data pipeline, and two places it runs — sim and the real robot.
 

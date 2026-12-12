@@ -17,8 +17,8 @@ Native replay of recorded left/right controller inputs reduced stationary
 grasp wrist drift from about 3 degrees to about 0.46 degrees. A controlled
 50 mm forward move after a recorded grasp reached about 49.94 mm on both
 arms while retaining the peg. Releasing the clutch still produced about
-1.3 mm lateral drift. These are simulation replay results, not a claim of
-zero drift or a new headset acceptance test.
+1.3 mm lateral drift. These measurements come from a simulation replay of recorded inputs.
+The project page also shows [how arm, starting pose and success criteria affect the result](https://wuhongwei-szu.github.io/wuhongwei-szu/p/blindpeg/).
 
 Use `origin` for development and pushes. `upstream` is for explicitly
 reviewed source updates only. Server and local checkouts should have the
@@ -31,6 +31,15 @@ For future updates: inspect local and server changes, commit and push to
 the personal branch, deploy that exact commit, then verify tracked-file
 hashes and relevant behavior. Preserve active collection and local data.
 
+
+## Changes in this fork
+
+| Area | What to inspect |
+| --- | --- |
+| OpenXR input | [Controller mapping](../src/sim/teleop_openxr.py) keeps the last accepted gripper command across a pause or rejected input. |
+| Recording | [Recovery](../src/sim/collection_recovery.py) checks each episode against its original attempt before publishing a rebuilt dataset. |
+| Tactile startup | [Process cleanup](../src/sensors/tactile_process.py) releases shared memory and process references after failed initialization. [Tests](../tests/test_openarms_record.py) distinguish a sensor error from a worker that never answers. |
+| Evaluation | [Shared cursor](../src/gym_airseai/env.py) publishes the next state before releasing the file lock so sibling workers can take turns. |
 
 ## Offline recovery checks
 
