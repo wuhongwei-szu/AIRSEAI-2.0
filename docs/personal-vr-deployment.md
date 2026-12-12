@@ -1,7 +1,7 @@
 # Personal VR deployment branch
 
 The maintained branch is `personal/blindpeg-vr` in
-<https://github.com/jkl-ddl/AIRSEAI-2.0>.
+<https://github.com/wuhongwei-szu/AIRSEAI-2.0/tree/personal/blindpeg-vr>.
 It starts at the original PR18 commit
 `c214a247337dcf8c6d3eb1862d4e025320446d60`; the upstream history and `main`
 remain available. No upstream pull request is part of this integration.
@@ -30,3 +30,19 @@ the equality claim. Never publish private access files in this fork.
 For future updates: inspect local and server changes, commit and push to
 the personal branch, deploy that exact commit, then verify tracked-file
 hashes and relevant behavior. Preserve active collection and local data.
+
+
+## Offline recovery checks
+
+When raw attempts are available, recovery compares the original merge's
+`meta/source_episodes.json` against each retained recording in attempt order.
+A missing or inconsistent source list leaves the old batch in place under
+`paths.original_completed`. A separate rebuild must pass the same checks
+before appearing under `paths.completed`. Review any `status: error` even
+when the rebuild succeeds. Interrupted clips retain empty training splits.
+Recovery for an already completed session remains idempotent.
+
+Run `python -m pytest tests/test_collection_recovery.py tests/test_gym_airseai.py`
+in the CPU test environment. The Gym client uses its existing strided state
+counter on systems without file locking. Linux workers flush the counter
+before releasing the shared lock.

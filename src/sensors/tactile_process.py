@@ -161,12 +161,13 @@ class TactileProcess:
             raise
 
     def check_health(self):
-        if self.status is not None and self.status.poll():
+        if self.status is not None:
             try:
-                error = self.status.recv()
-            except EOFError:
-                error = "Tactile worker closed its status channel"
-            raise RuntimeError(error)
+                # A worker exit can break poll() on Windows or recv() on POSIX.
+                if self.status.poll():
+                    raise RuntimeError(self.status.recv())
+            except (EOFError, OSError) as exc:
+                raise RuntimeError("Tactile worker closed its status channel") from exc
         if self.process is None or not self.process.is_alive():
             raise RuntimeError("Tactile worker is not running")
 

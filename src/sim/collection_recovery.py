@@ -4,8 +4,9 @@ from __future__ import annotations
 import datetime
 import json
 import os
-from pathlib import Path
 import uuid
+from dataclasses import dataclass
+from pathlib import Path
 
 
 def _read(path):
@@ -53,6 +54,32 @@ def _discarded(row):
     return row.get("status") in ("discarded", "reset") or row.get("discarded") is True
 
 
+@dataclass(frozen=True)
+class _CompletedAttempt:
+    raw: Path
+    frames: int
+    digest: str
+    proof: dict
+
+    def provenance(self):
+        return dict(attempt_id=int(self.raw.parent.name), source=str(self.raw), proof=self.proof)
+
+
+def _verify_completed(dataset, counts, completed):
+    """Check the ordered source identities written by merge_recordings, not just totals."""
+    if counts != (len(completed), sum(item.frames for item in completed)):
+        raise ValueError("Completed batch counts differ from verified attempts")
+    records = json.loads((dataset / "meta" / "source_episodes.json").read_text(encoding="utf-8"))
+    if not isinstance(records, list) or len(records) != len(completed):
+        raise ValueError("Invalid source episode inventory")
+    for index, (row, item) in enumerate(zip(records, completed, strict=True)):
+        # Each retained raw recording contains exactly one episode, always index 0.
+        if (not isinstance(row, dict) or type(row.get("episode_index")) is not int
+                or row["episode_index"] != index or type(row.get("source_episode_index")) is not int
+                or row["source_episode_index"] != 0 or row.get("source_sha256") != item.digest):
+            raise ValueError(f"Completed episode {index} differs from verified attempt {item.raw.parent.name}")
+
+
 def recover_session(session_dir):
     """Recover one stopped batch. Partial clips remain separate and require review.
 
@@ -78,7 +105,7 @@ def recover_session(session_dir):
     def output_root():
         nonlocal output
         if output is None:
-            name = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex
+            name = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex
             parent = session / "recovered"
             parent.mkdir(exist_ok=True)
             output = parent / name
@@ -93,8 +120,7 @@ def recover_session(session_dir):
     try:
         candidates, recover, inspect, merge = _vendor_api()
         completed = []
-        provenance = []
-        retained = 0
+        discarded = False
         attempts = session / "report" / "attempts"
         for folder in sorted(attempts.iterdir() if attempts.is_dir() else [], key=lambda p: p.name):
             if not folder.is_dir() or not folder.name.isdigit():
@@ -107,6 +133,7 @@ def recover_session(session_dir):
                     raise ValueError("Invalid write-intent row")
                 # Explicit human Y/reset decisions dominate every other piece of evidence.
                 if _discarded(result) or _discarded(row):
+                    discarded = True
                     continue
                 raw = folder / "raw"
                 info_path = raw / "meta" / "info.json"
@@ -120,11 +147,9 @@ def recover_session(session_dir):
                     proof = result if saved else row
                     if intended and not saved and (type(proof.get("frames")) is not int or proof["frames"] != frames):
                         raise ValueError("Completed raw frame count differs from save intent")
-                    if saved and "frames" in proof and proof["frames"] != frames:
+                    if saved and "frames" in proof and (type(proof["frames"]) is not int or proof["frames"] != frames):
                         raise ValueError("Completed raw frame count differs from result")
-                    completed.append(raw)
-                    provenance.append(dict(attempt_id=int(folder.name), source=str(raw), proof=proof))
-                    retained += episodes
+                    completed.append(_CompletedAttempt(raw, frames, checked["digest"], proof))
                     summary["paths"]["retained_sources"].append(str(raw))
                     # A finalized spool can remain after a crash before its cleanup.
                     continue
@@ -175,38 +200,34 @@ def recover_session(session_dir):
                 _atomic_json(summary_path, summary)
             except Exception as exc:
                 error(folder, exc)
-        summary["retained_count"] = retained
+        summary["retained_count"] = len(completed)
         dataset = session / "dataset"
-        existing = False
-        completed_frames = sum(_counts(_read(raw / "meta" / "info.json"))[1] for raw in completed)
         if (dataset / "meta" / "info.json").exists():
             try:
-                existing_info = inspect(dataset)["info"]
-                existing_count, existing_frames = _counts(existing_info)
-                summary["retained_count"] = max(retained, existing_count)
+                existing_counts = _counts(inspect(dataset)["info"])
+                if completed:
+                    _verify_completed(dataset, existing_counts, completed)
+                elif discarded:
+                    raise ValueError("Existing batch has no confirmed retained attempts after discards")
+                summary["retained_count"] = existing_counts[0]
                 summary["paths"]["completed"] = str(dataset)
-                # A valid older/subset merge is not evidence that every verified
-                # completed attempt is included. Preserve it, but publish a new
-                # complete set rather than silently omitting later attempts.
-                existing = not completed or (existing_count, existing_frames) == (retained, completed_frames)
-                if not existing:
-                    summary["paths"]["original_completed"] = str(dataset)
-                    error(dataset, ValueError("Existing completed batch counts differ from verified completed attempts; "
-                                              "original batch retained and verified attempts rebuilt separately"))
             except Exception as exc:
+                # Never overwrite an earlier merge. A stale or reordered merge
+                # may have the correct totals and still refer to discarded data.
+                summary["paths"]["original_completed"] = str(dataset)
                 error(dataset, exc)
-        if completed and not existing:
+        if completed and summary["paths"]["completed"] is None:
             try:
                 destination = output_root() / "completed"
                 if destination.exists():
                     raise FileExistsError("Completed recovery output already exists")
-                merge(completed, destination)
-                merged_count, merged_frames = _counts(inspect(destination)["info"])
-                if (merged_count, merged_frames) != (retained, completed_frames):
-                    raise ValueError("Merged completed recording counts differ from verified sources")
+                merge([item.raw for item in completed], destination)
+                _verify_completed(destination, _counts(inspect(destination)["info"]), completed)
+                _atomic_json(output_root() / "completed_provenance.json", dict(
+                    sources=[item.provenance() for item in completed],
+                    note="Original criterion labels are preserved; interrupted recovery clips are separate.",
+                ))
                 summary["paths"]["completed"] = str(destination)
-                _atomic_json(output_root() / "completed_provenance.json", dict(sources=provenance,
-                             note="Original criterion labels are preserved; interrupted recovery clips are separate."))
             except Exception as exc:
                 error(session / "recovered", exc)
         summary["status"] = "error" if summary["errors"] else "complete"

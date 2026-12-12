@@ -338,6 +338,19 @@ def test_recording_queue_overflow_is_explicit():
         writer.put("frame", {})
 
 
+@pytest.mark.parametrize("at", ["poll", "recv"])
+def test_worker_pipe_closure_never_returns_cached_input(at):
+    def disconnected():
+        raise BrokenPipeError("worker exited")
+
+    tactile = TactileProcess({"finger": "fake"}, height=4, width=6)
+    tactile.status = SimpleNamespace(poll=disconnected if at == "poll" else lambda: True, recv=disconnected)
+    tactile.process = SimpleNamespace(is_alive=lambda: True)
+    with pytest.raises(RuntimeError, match="status channel") as error:
+        tactile.get_latest()
+    assert isinstance(error.value.__cause__, BrokenPipeError)
+
+
 def test_dead_tactile_worker_is_detected():
     tactile = TactileProcess({"finger": "fake"}, height=4, width=6, manager_factory=FakeSensors)
     try:

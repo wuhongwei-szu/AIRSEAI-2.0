@@ -6,10 +6,10 @@ grip poses drive the two simulated arms, squeeze clutches motion, and trigger
 controls the corresponding jaw. No physical-robot interface is used here.
 """
 
-from dataclasses import dataclass
 import os
 import sys
 import time
+from dataclasses import dataclass
 
 import numpy as np
 from isaaclab.devices.openxr.openxr_device import OpenXRDevice, OpenXRDeviceCfg
@@ -17,7 +17,6 @@ from omni.kit.xr.core import XRCore, XRPoseValidityFlags
 
 from sim.teleop import Command, KeyboardDevice, rotate_quaternion
 from sim.vr_pose_solver import make_harness_compute
-
 
 _SIDES = ("right", "left")
 _REQUIRED_POSE_FLAGS = XRPoseValidityFlags.POSITION_VALID | XRPoseValidityFlags.ORIENTATION_VALID
@@ -99,7 +98,8 @@ def _controller_pose(device, poses):
     if reported:
         return None, ""
     if "" in poses:
-        return _tracked_pose(poses, ""), "default"
+        value = _tracked_pose(poses, "")
+        return value, "default" if value is not None else ""
     for name in ("grip", "aim"):
         try:
             if device.has_pose(name):
@@ -239,9 +239,11 @@ class TrackedHands(OpenXRDevice):
                 active = False
             if not active:
                 continue
-            pose, pose_name = _controller_pose(device, poses)
             squeeze = _axis_input(device, "squeeze")
-            if pose is None or squeeze is None:
+            if squeeze is None:
+                continue
+            pose, pose_name = _controller_pose(device, poses)
+            if pose is None:
                 continue
             result[side] = XRHandSample(
                 pose=pose,
@@ -260,8 +262,8 @@ class TrackedHands(OpenXRDevice):
                         and (desc.validity_flags & _REQUIRED_POSE_FLAGS) == _REQUIRED_POSE_FLAGS
                         and _pose_vector(desc.pose_matrix) is not None):
                     import carb
-                    from pxr import Gf, UsdGeom
                     import omni.usd
+                    from pxr import Gf, UsdGeom
 
                     profile = core.get_profile("ar")
                     settings_path = profile.get_persistent_path()
@@ -432,16 +434,8 @@ class OpenXRHandDevice(KeyboardDevice):
     def begin_episode(self, ctx):
         super().begin_episode(ctx)
         self._xr.reset()
-        self._previous.clear()
-        self._palm_sample_previous.clear()
-        self._controller_previous.clear()
-        self._controller_sample_previous.clear()
-        self._controller_anchors.clear()
-        self._controller_release_targets.clear()
-        self._controller_target_error.clear()
+        self._clear_motion()
         self._motion_rebased = []
-        self._arm_targets.clear()
-        self._pending.clear()
         self._mode = None
         self._button_previous.clear()
         self._buttons_armed = False
@@ -505,7 +499,7 @@ class OpenXRHandDevice(KeyboardDevice):
                 chain = self.h._chains[side]
                 joints = chain["arm"].joint_ids
 
-                def values(name, *, degrees=False):
+                def values(name, *, degrees=False, joints=joints):
                     value = getattr(data, name, None)
                     if value is None:
                         return None
@@ -548,11 +542,8 @@ class OpenXRHandDevice(KeyboardDevice):
             "Tracking loss freezes simulation; re-acquisition re-baselines poses."
         )
 
-    def _switch_mode(self, mode):
-        if mode == self._mode:
-            return
-        previous_mode = self._mode
-        self._mode = mode
+    def _clear_motion(self):
+        """Forget all baselines when starting an episode or changing input source."""
         self._previous.clear()
         self._palm_sample_previous.clear()
         self._controller_previous.clear()
@@ -562,6 +553,13 @@ class OpenXRHandDevice(KeyboardDevice):
         self._controller_target_error.clear()
         self._arm_targets.clear()
         self._pending.clear()
+
+    def _switch_mode(self, mode):
+        if mode == self._mode:
+            return
+        previous_mode = self._mode
+        self._mode = mode
+        self._clear_motion()
         self._button_previous.clear()
         self._buttons_armed = False
         if previous_mode == "controller" or mode == "controller":
@@ -605,6 +603,11 @@ class OpenXRHandDevice(KeyboardDevice):
             self._last_tracking_valid = True
             if cmd.toggle_pause:
                 self._recording_active = not self._recording_active
+            if not self._recording_active:
+                # Keep the requested grip, but never accumulate motion while
+                # the collector is paused. Resume advances by one step.
+                self._jaws.update(jaws_before)
+                cmd.jaw = self._jaws[cmd.side]
             pose = selected.pose
             previous = self._previous.get(cmd.side)
             previous_sample = self._palm_sample_previous.get(cmd.side)
@@ -639,12 +642,7 @@ class OpenXRHandDevice(KeyboardDevice):
         self._controller_buttons(samples, cmd)
         if cmd.toggle_pause:
             self._recording_active = not self._recording_active
-            self._controller_previous.clear()
-            self._controller_sample_previous.clear()
-            self._controller_anchors.clear()
-            self._controller_release_targets.clear()
-            self._controller_target_error.clear()
-            self._arm_targets.clear()
+            self._clear_motion()
         if _XR_DIAG_ENABLED and (cmd.toggle_pause or cmd.mark_success or cmd.finish or cmd.discard):
             print(
                 "[AIRSEAI_XR_DIAG] command "
@@ -813,6 +811,10 @@ class OpenXRHandDevice(KeyboardDevice):
             accepted = self.h.step_ik_toward(pos.tolist(), jaw, quat.tolist(), **self._ik_options())
             if accepted is False:
                 self._safety_rejected.append(side)
+                # The harness rejected the whole command, including the jaw.
+                # Use the latched command as the next slew baseline.
+                grip = self.h._chains[side]["grip_ids"][0]
+                self._jaws[side] = float(self.h._hold[0, grip])
                 self._arm_targets.pop(side, None)
                 self._controller_previous.pop(side, None)
                 self._controller_sample_previous.pop(side, None)

@@ -90,3 +90,35 @@ def test_a_variant_promises_the_keys_its_dataset_has(variant):
         assert cfg.features_map[name] == f"observation.images.{name}"
     assert cfg.features["agent_pos"].shape == (16,)
     assert cfg.features["action"].shape == (16,)
+
+
+def test_without_fcntl_the_client_uses_its_local_stride(monkeypatch):
+    monkeypatch.setattr("gym_airseai.env.fcntl", None)
+    env = AirseaiEnv.__new__(AirseaiEnv)
+    env.init_state_id, env._stride, env._cursor = 1, 3, env._cursor_path("stack_cube")
+    assert env._cursor is None
+    assert [env._next_state_id() for _ in range(3)] == [1, 4, 7]
+
+
+def test_shared_cursor_is_published_before_unlock_and_fallback_continues(tmp_path, monkeypatch):
+    path = tmp_path / "run.cursor"
+
+    class Lock:
+        LOCK_EX, LOCK_UN = 1, 2
+
+        def __init__(self):
+            self.published = []
+
+        def flock(self, handle, kind):
+            if kind == self.LOCK_UN:
+                self.published.append(path.read_text())
+
+    lock = Lock()
+    monkeypatch.setattr("gym_airseai.env.fcntl", lock)
+    env = AirseaiEnv.__new__(AirseaiEnv)
+    env.init_state_id, env._stride, env._cursor = 2, 2, path
+    assert [env._next_state_id() for _ in range(2)] == [2, 3]
+    assert lock.published == ["3", "4"]
+    env._cursor = tmp_path  # A directory cannot be opened as a cursor file.
+    assert env._next_state_id() == 5
+    assert env._cursor is None

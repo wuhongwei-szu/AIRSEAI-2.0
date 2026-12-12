@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-
+import torch
 
 SOURCE = Path(__file__).resolve().parents[1] / "src" / "sim" / "teleop_openxr.py"
 
@@ -45,6 +45,8 @@ def _module(monkeypatch):
 
     packages = {
         "isaaclab": {},
+        "isaaclab.utils": {},
+        "isaaclab.utils.math": {"compute_pose_error": lambda *a, **kw: pytest.fail("Unexpected SDK solve")},
         "isaaclab.devices": {"Se3Keyboard": FakeKeyboard, "Se3KeyboardCfg": lambda **kw: kw},
         "isaaclab.devices.openxr": {},
         "isaaclab.devices.openxr.openxr_device": {
@@ -90,9 +92,16 @@ class FakeHarness:
         self.jaws = {side: 0.04 for side in ("right", "left")}
         self._chains = {"right": {"grip_ids": [3]}, "left": {"grip_ids": [7]}}
         self._position_ids = {"right": slice(0, 3), "left": slice(4, 7)}
+        for side, ids in self._position_ids.items():
+            self._chains[side]["arm"] = types.SimpleNamespace(joint_ids=ids)
         self._hold = None
         self.ik_options = []
+        self.ik_pose = types.SimpleNamespace(compute=None)
         self.robot = types.SimpleNamespace(
+            data=types.SimpleNamespace(
+                joint_pos=torch.zeros((1, 8), dtype=torch.float64),
+                soft_joint_pos_limits=torch.tensor([[[-1.0, 1.0]] * 8], dtype=torch.float64),
+            ),
             set_joint_position_target=self._commit_latch,
             write_data_to_sim=lambda: None,
         )
@@ -113,22 +122,29 @@ class FakeHarness:
         return np.array([1.0, 0.0, 0.0, 0.0])
 
     def latch(self):
-        self._hold = np.array([
+        self._hold = torch.tensor([
             [*self.commands["right"], self.jaws["right"], *self.commands["left"], self.jaws["left"]]
-        ])
+        ], dtype=torch.float64)
 
     def hold_grip(self, side, jaw):
         self._hold[0, self._chains[side]["grip_ids"][0]] = jaw
 
     def _commit_latch(self, target):
-        self.commands = {side: target[0, ids].copy() for side, ids in self._position_ids.items()}
+        self.robot.data.joint_pos = target.clone()
+        self.commands = {side: np.asarray(target[0, ids].tolist()) for side, ids in self._position_ids.items()}
         self.jaws = {side: float(target[0, chain["grip_ids"][0]]) for side, chain in self._chains.items()}
 
     def step_ik_toward(self, pos, jaw, _quat, **options):
         self.ik_options.append(options)
         # Like Harness, each IK starts from the latched command vector.
-        target = self._hold.copy()
-        target[0, self._position_ids[self.selected]] = pos
+        target = self._hold.clone()
+        # The real Harness caps each step relative to the measured TCP while
+        # the controller retains the complete, unclipped clutch displacement.
+        here = self.tcp_pos()
+        delta = np.asarray(pos) - here
+        cap = options["max_speed"] * self.control_dt
+        step = delta * min(1.0, cap / max(1e-12, float(np.linalg.norm(delta))))
+        target[0, self._position_ids[self.selected]] = target.new_tensor((here + step).tolist())
         target[0, self._chains[self.selected]["grip_ids"][0]] = jaw
         self._commit_latch(target)
 
@@ -136,7 +152,7 @@ class FakeHarness:
 def _adapter(module, *, vr_position_gain=1.0, knobs=None):
     harness = FakeHarness()
     device = module.OpenXRHandDevice(
-        None, harness, knobs={"open_width": 0.04} if knobs is None else knobs,
+        types.SimpleNamespace(name="test_task"), harness, knobs={"open_width": 0.04} if knobs is None else knobs,
         pos_speed=0.08, rot_speed=0.6,
         jaw_speed=0.02, vr_position_gain=vr_position_gain,
     )
@@ -215,7 +231,7 @@ def test_bimanual_commands_merge_and_tracking_loss_rebaselines(monkeypatch):
     assert cmd.tracking_valid and cmd.toggle_pause
     device.apply(cmd)  # Clutch first press sets the pose baseline.
     samples = {"right": _sample(module, 0.02), "left": _sample(module, -0.02)}
-    device.advance(0.05)  # First engaged frame establishes the baseline.
+    device.apply(device.advance(0.05))  # First engaged frame establishes the baseline.
     samples = {"right": _sample(module, 0.04), "left": _sample(module, -0.04)}
     cmd = device.advance(0.05)
     device.apply(cmd)
@@ -252,7 +268,7 @@ def test_controller_position_gain_scales_small_motion(monkeypatch, gain, expecte
     device._xr.advance = lambda: samples
     device._dev.callbacks["SPACE"]()
     device.apply(device.advance(0.0))
-    device.advance(0.05)  # Establish both grip-pose baselines.
+    device.apply(device.advance(0.05))  # Establish both grip-pose baselines.
     samples["right"] = _sample(module, 0.001)
     device.apply(device.advance(0.10))
     assert np.isclose(harness.commands["right"][0], expected)
@@ -266,7 +282,7 @@ def test_position_gain_clamps_after_raw_controller_jump_check(monkeypatch):
     device._xr.advance = lambda: samples
     device._dev.callbacks["SPACE"]()
     device.apply(device.advance(0.0))
-    device.advance(0.05)
+    device.apply(device.advance(0.05))
 
     # Raw 0.2 m is below the tracking-jump threshold; gain is applied before
     # the per-frame 0.004 m motion limit.
@@ -451,7 +467,8 @@ def test_controller_clutch_and_button_edges(monkeypatch):
     assert np.array_equal(harness.commands["left"], np.zeros(3))
 
     samples["left"] = _sample(module, 0.2, squeeze=1.0)
-    device.advance(0.15)  # Clutch acquisition is motionless.
+    device.apply(device.advance(0.15))  # Clutch acquisition is motionless.
+    assert np.array_equal(harness.commands["left"], np.zeros(3))
     samples["left"] = _sample(module, 0.21, squeeze=1.0)
     cmd = device.advance(0.20)
     device.apply(cmd)
@@ -598,7 +615,7 @@ def test_palm_latches_each_step_and_rejection_preserves_held_command(monkeypatch
     original_step = harness.step_ik_toward
 
     def track_step(*args, **kwargs):
-        references.append(harness._hold[0, :3].copy())
+        references.append(np.asarray(harness._hold[0, :3].tolist()))
         return original_step(*args, **kwargs)
 
     latches = []
@@ -606,7 +623,7 @@ def test_palm_latches_each_step_and_rejection_preserves_held_command(monkeypatch
 
     def track_latch():
         original_latch()
-        latches.append(harness._hold[0, :3].copy())
+        latches.append(np.asarray(harness._hold[0, :3].tolist()))
 
     harness.step_ik_toward = track_step
     harness.latch = track_latch
@@ -629,7 +646,7 @@ def test_palm_latches_each_step_and_rejection_preserves_held_command(monkeypatch
     device.apply(device.advance(0.15))
     assert len(latches) == 3
     np.testing.assert_allclose(latches[-1], latches[-2])
-    np.testing.assert_allclose(harness._hold[0, :3], harness.commands["right"])
+    np.testing.assert_allclose(harness._hold[0, :3].tolist(), harness.commands["right"])
     assert device.diagnostics_snapshot()["safety_rejected"] == ["right"]
     assert device._cmd_pos is device._cmd_quat is None
 
@@ -655,8 +672,8 @@ def test_palm_invalid_flags_are_not_reused(monkeypatch):
     module, _ = _module(monkeypatch)
     pose = types.SimpleNamespace(validity_flags=1, pose_matrix=object())
     assert module._tracked_pose({"palm": pose}, "palm") is None
-    assert module._controller_pose({"grip": pose}) == (None, "")
-    assert module._controller_pose({"": pose}) == (None, "")
+    assert module._controller_pose(None, {"grip": pose}) == (None, "")
+    assert module._controller_pose(None, {"": pose}) == (None, "")
 
 
 def test_paused_palm_gripper_stays_frozen_until_resume(monkeypatch):
@@ -720,3 +737,40 @@ def test_opt_in_diagnostic_survives_late_xr_core(monkeypatch, capsys):
     assert reader.advance() == {}
     assert "left:device_none" in capsys.readouterr().out
 
+
+def test_solver_is_restored_on_rejected_apply(monkeypatch):
+    module, _ = _module(monkeypatch)
+    device, harness = _adapter(module)
+    samples = {side: _sample(module, 0.0) for side in ("right", "left")}
+    device._xr.advance = lambda: samples
+    old_compute = object()
+    harness.ik_pose.compute = old_compute
+    device._dev.callbacks["SPACE"]()
+    device.apply(device.advance(0.0))
+    device.apply(device.advance(0.05))
+    assert harness.ik_pose.compute is old_compute
+
+    def fail(*args, **kwargs):
+        assert harness.ik_pose.compute is not old_compute
+        raise RuntimeError("simulated solver failure")
+
+    harness.step_ik_toward = fail
+    samples["right"] = _sample(module, 0.01)
+    with pytest.raises(RuntimeError, match="simulated solver failure"):
+        device.apply(device.advance(0.10))
+    assert harness.ik_pose.compute is old_compute
+
+
+@pytest.mark.parametrize("pose_name", ["grip", "aim", ""])
+def test_invalid_reported_pose_cannot_use_legacy_matrix(monkeypatch, pose_name):
+    module, xr_core = _module(monkeypatch)
+    active = types.SimpleNamespace(
+        get_all_virtual_world_poses=lambda: {pose_name: types.SimpleNamespace(validity_flags=1)},
+        is_active=lambda: True,
+        has_input_gesture=lambda *_: True,
+        get_input_gesture_value=lambda *_: 1.0,
+        has_pose=lambda *_: True,
+        get_virtual_world_pose=lambda *_: pytest.fail("Explicit invalid flags have priority"),
+    )
+    xr_core.current = types.SimpleNamespace(get_input_device=lambda _: active)
+    assert module.TrackedHands(object()).advance() == {}

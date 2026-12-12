@@ -7,7 +7,6 @@ Actions are joint targets for the right arm, right jaw, left arm and left jaw.
 
 from __future__ import annotations
 
-import fcntl
 import os
 import signal
 import socket
@@ -16,6 +15,11 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # Windows uses the existing local, strided cursor.
+    fcntl = None
 
 import gymnasium as gym
 import numpy as np
@@ -165,6 +169,8 @@ class AirseaiEnv(gym.Env):
         """One cursor per evaluation run, named after the process that owns
         the environments and when it started, so a later run never inherits
         an earlier one's position."""
+        if fcntl is None:
+            return None
         try:
             ppid = os.getppid()
             with open(f"/proc/{ppid}/stat") as f:
@@ -189,8 +195,10 @@ class AirseaiEnv(gym.Env):
                     f.seek(0)
                     f.truncate()
                     f.write(str(i + 1))
+                    f.flush()  # Publish the next ID before another worker acquires the lock.
                 finally:
                     fcntl.flock(f, fcntl.LOCK_UN)
+            self.init_state_id = i + self._stride
             return i
         except Exception:
             self._cursor = None
